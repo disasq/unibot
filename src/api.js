@@ -1,6 +1,6 @@
 import { upsertUser, ensureCourse, loadAll, publicUser, syncDeadlines } from './data.js';
 import { parseICS, toSlots, toDeadlines } from './ics.js';
-import { extractToken, ws, syncGrades, sealToken } from './moodle.js';
+import { cookieHeader, validateCookie, scrapeGrades, sealToken, CookieDead } from './moodle.js';
 import { nowLocal } from './time.js';
 
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
@@ -179,20 +179,27 @@ export async function api(env, tgUser, req, url) {
     return { ...(await state(env, uid)), synced: r };
   }
 
-  // ---- Moodle grades ----
+  // ---- Moodle grades (cookie scraping) ----
   if (path === '/moodle/connect' && m === 'POST') {
-    const token = extractToken(body.link);
-    if (!token) throw err('Не нашёл токен. Вставь ссылку целиком, начиная с moodlemobile://token=');
-    const info = await ws(env, token, 'core_webservice_get_site_info').catch((e) => { throw err('Moodle не принял токен: ' + e.message); });
-    await db.prepare('UPDATE users SET moodle_token=?, moodle_userid=? WHERE id=?').bind(await sealToken(env, token), info.userid, uid).run();
+    const cookie = cookieHeader(body.cookie);
+    if (!cookie) throw err('Вставь значение cookie MoodleSession');
+    let courses;
+    try { courses = await validateCookie(env, cookie); }
+    catch (e) { throw err(e.code === 'COOKIE_DEAD' ? 'Кука не принята — скопируй свежую MoodleSession и войди в Moodle заново' : 'Не достучался до Moodle: ' + e.message); }
+    await db.prepare('UPDATE users SET moodle_token=? WHERE id=?').bind(await sealToken(env, body.cookie.trim()), uid).run();
     const user = await db.prepare('SELECT * FROM users WHERE id=?').bind(uid).first();
-    const r = await syncGrades(env, user);
-    return { ...(await state(env, uid)), synced: r, moodleName: info.fullname };
+    const r = await scrapeGrades(env, user).catch((e) => { throw err('Кука принята, но оценки не прочитались: ' + e.message); });
+    return { ...(await state(env, uid)), synced: r, moodleName: `${courses} курсов` };
   }
   if (path === '/moodle/sync' && m === 'POST') {
     const user = await db.prepare('SELECT * FROM users WHERE id=?').bind(uid).first();
     if (!user.moodle_token) throw err('Moodle не подключён');
-    const r = await syncGrades(env, user);
+    let r;
+    try { r = await scrapeGrades(env, user); }
+    catch (e) {
+      if (e.code === 'COOKIE_DEAD') { await db.prepare('UPDATE users SET moodle_token=NULL WHERE id=?').bind(uid).run(); throw err('Кука Moodle истекла — вставь свежую в настройках'); }
+      throw err(e.message);
+    }
     return { ...(await state(env, uid)), synced: r };
   }
   if (path === '/moodle' && m === 'DELETE') {

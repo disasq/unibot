@@ -11,12 +11,12 @@ run_worker_first = ["/api/*", "/bot", "/setup"]
 [[d1_databases]]
 binding = "DB"
 database_name = "unibot"
-database_id = "05a9ba56-2bbb-4c4d-a40f-b3d002a97a99"
+database_id = "PASTE_ID_FROM_wrangler_d1_create"
 
 [triggers]
 crons = ["*/10 * * * *"]
 
 [vars]
 MOODLE_URL = "https://lms.astanait.edu.kz"
-APP_URL = "https://unibot.diassaqyp111.workers.dev/"
+APP_URL = "https://unibot.YOUR-SUBDOMAIN.workers.dev"
 # secrets (wrangler secret put): BOT_TOKEN, WEBHOOK_SECRET

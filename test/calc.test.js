@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gradeSummary, attendanceSummary, countWeekday, trimesterInfo } from '../public/calc.js';
 import { parseICS, toDeadlines, toSlots } from '../src/ics.js';
-import { extractToken, initials, matchCourse } from '../src/moodle.js';
+import { cookieHeader, initials, matchCourse, parseGradeReport, itemId } from '../src/moodle.js';
 import { verifyInitData, signInitData } from '../src/telegram.js';
 
 test('grades: syllabus breakdown + needed final', () => {
@@ -80,13 +80,32 @@ test('ics: deadlines and slots', () => {
   assert.deepEqual([s[0].weekday, s[0].start, s[0].end, s[0].room], [5, '13:05', '13:55', 'IEC-305']);
 });
 
-test('moodle token + course match', () => {
-  const tok = 'a'.repeat(32);
-  assert.equal(extractToken('moodlemobile://token=' + btoa('sig:::' + tok + ':::priv')), tok);
-  assert.equal(extractToken(tok), tok);
-  assert.equal(extractToken('garbage'), null);
+test('moodle cookie + course match', () => {
+  assert.equal(cookieHeader('abc123'), 'MoodleSession=abc123');
+  assert.equal(cookieHeader('MoodleSession=xyz; MOODLEID1_=1'), 'MoodleSession=xyz; MOODLEID1_=1');
+  assert.equal(cookieHeader('Cookie: MoodleSession=zz'), 'MoodleSession=zz');
   assert.equal(initials('Software Quality Assurance and Testing'), 'SQAT');
-  assert.equal(matchCourse([{ name: 'SQAT' }], { fullname: 'Software Quality Assurance and Testing', shortname: 'SQAT-2026' }).name, 'SQAT');
+  assert.equal(matchCourse([{ name: 'SQAT' }], 'Software Quality Assurance and Testing').name, 'SQAT');
+  assert.equal(matchCourse([{ name: 'Information Security Fundamentals' }], 'Information Security Fundamentals').name, 'Information Security Fundamentals');
+  assert.ok(itemId(1, 'Midterm') !== itemId(1, 'Endterm'));
+  assert.equal(itemId(1, 'Midterm'), itemId(1, 'midterm'));  // norm-stable
+});
+
+test('moodle grade report parser (real AITU structure)', () => {
+  const html = `<table class="table generaltable user-grade"><tbody>
+    <tr><th class="level1 category column-itemname cell c0">ISF | Teacher</th></tr>
+    <tr><th class="level2 category column-itemname cell c0">Register(not to edit)</th></tr>
+    <tr class="item">
+      <th class="level3 item column-itemname cell c0"><span class="accesshide">Attendance</span><a href="/x?sesskey=ZZ&id=1">Attendance</a></th>
+      <td class="column-weight">-</td><td class="column-grade">78.00</td><td class="column-range">0&ndash;100</td><td class="column-percentage">78.00 %</td></tr>
+    <tr class="item">
+      <th class="level3 item column-itemname cell c0"><span class="accesshide">Assignment</span><a href="/x?sesskey=ZZ&id=2">Midterm</a></th>
+      <td class="column-weight">-</td><td class="column-grade">-</td><td class="column-range">0&ndash;100</td><td class="column-percentage">-</td></tr></tbody></table>`;
+  const { course, items } = parseGradeReport(html);
+  assert.equal(course, 'ISF');
+  assert.equal(items.length, 2);
+  assert.deepEqual(items[0], { name: 'Attendance', score: 78, max: 100 });
+  assert.deepEqual(items[1], { name: 'Midterm', score: null, max: 100 });
 });
 
 test('telegram initData', async () => {

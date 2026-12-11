@@ -575,7 +575,6 @@ function courseSheet(courseId) {
 
 function settingsSheet() {
   const u = S.user;
-  const launch = `${S.moodleUrl}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=${Math.floor(Math.random() * 1e9)}&urlscheme=moodlemobile`;
   const el = sheet(`<div class="sheet-head"><h2>Настройки</h2><button class="btn ghost sm" data-close>✕</button></div>
     <div class="label">Триместр (10 недель теории)</div>
     <div class="grid2"><input class="field mono" type="date" id="s-start" value="${u.semester_start || ''}"><input class="field mono" type="date" id="s-end" value="${u.semester_end || ''}"></div>
@@ -588,13 +587,14 @@ function settingsSheet() {
     <input class="field" id="s-ics" placeholder="https://lms.astanait.edu.kz/calendar/export_execute.php?…" value="${esc(u.ics_url || '')}">
 
     <div class="label">Оценки из Moodle ${u.moodle_connected ? '<span class="chip ok">подключено</span>' : ''}</div>
-    ${u.moodle_connected ? `<div class="toolbar"><button class="btn soft sm" id="m-sync">${icon('refresh', 16)}Синхронизировать</button><button class="btn danger sm" id="m-off">Отключить</button></div>`
-      : `<ol class="steps"><li>Открой ссылку ниже <b>на компьютере в Chrome</b> и войди через Microsoft.</li>
-        <li>Страница попробует открыть приложение Moodle и ничего не произойдёт. Это нормально.</li>
-        <li>Нажми <b>F12 → Console</b>, там будет ошибка с <b>moodlemobile://token=…</b>. Скопируй эту ссылку целиком.</li>
-        <li>Вставь сюда. Токен хранится зашифрованным, пароль мне не нужен.</li></ol>
-        <div class="toolbar"><button class="btn ghost sm" id="m-copy">Скопировать ссылку для входа</button></div>
-        <textarea class="field mono" id="m-link" placeholder="moodlemobile://token=…"></textarea>
+    ${u.moodle_connected ? `<div class="muted" style="font-size:13px;margin:0 4px 8px">Оценки тянутся сами раз в 6 часов. Если кука истечёт — бот напишет, вставишь свежую.</div>
+      <div class="toolbar"><button class="btn soft sm" id="m-sync">${icon('refresh', 16)}Синхронизировать</button><button class="btn danger sm" id="m-off">Отключить</button></div>`
+      : `<ol class="steps"><li><b>На компьютере в Chrome</b> зайди на lms.astanait.edu.kz и войди через Microsoft.</li>
+        <li><b>F12</b> → вкладка <b>Application</b> (Приложение) → слева <b>Cookies</b> → <b>lms.astanait.edu.kz</b>.</li>
+        <li>Найди строку <b>MoodleSession</b>, скопируй её <b>Value</b> (значение).</li>
+        <li>Вставь сюда. Кука хранится зашифрованной, пароль и Microsoft не трогаем.</li></ol>
+        <div class="toolbar"><button class="btn ghost sm" id="m-open">Открыть Moodle ${icon('external', 15)}</button></div>
+        <textarea class="field mono" id="m-cookie" placeholder="значение MoodleSession (или MoodleSession=…)"></textarea>
         <button class="btn soft full" id="m-connect">Подключить</button>`}
 
     <div class="label">Структура оценок по предметам</div>
@@ -618,11 +618,13 @@ function settingsSheet() {
   $('#s-addcourse', el).addEventListener('click', addCourseSheet);
   $('#s-start', el).addEventListener('change', (e) => { if (e.target.value) $('#s-end', el).value = addDays(e.target.value, 68); });
   $('#open-cal', el).addEventListener('click', () => openLink(`${S.moodleUrl}/calendar/export.php`));
-  $('#m-copy', el)?.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(launch); toast('Скопировано, открой на компьютере'); } catch { openLink(launch); }
+  $('#m-open', el)?.addEventListener('click', () => openLink(`${S.moodleUrl}/my/`));
+  $('#m-connect', el)?.addEventListener('click', () => {
+    const v = $('#m-cookie', el).value.trim();
+    if (!v) return toast('Вставь значение MoodleSession');
+    act(() => call('/moodle/connect', 'POST', { cookie: v }),
+      (r) => `Подключено: ${r.synced.courses} предметов, ${r.synced.items} оценок`).then(() => settingsSheet());
   });
-  $('#m-connect', el)?.addEventListener('click', () => act(() => call('/moodle/connect', 'POST', { link: $('#m-link', el).value }),
-    (r) => `Moodle: ${r.moodleName || 'ок'} · предметов ${r.synced.courses}, оценок ${r.synced.items}`).then(() => settingsSheet()));
   $('#m-sync', el)?.addEventListener('click', () => act(() => call('/moodle/sync', 'POST'), (r) => `Обновлено оценок: ${r.synced.updated}`));
   $('#m-off', el)?.addEventListener('click', () => act(() => call('/moodle', 'DELETE'), 'Отключено').then(() => settingsSheet()));
   $('#s-save', el).addEventListener('click', async () => {

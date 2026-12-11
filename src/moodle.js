@@ -1,21 +1,9 @@
-// Moodle mobile web-service client (grades sync).
-// AITU logs in via Microsoft, so the token is taken once from the mobile-app launch flow:
-//   {MOODLE_URL}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=12345&urlscheme=moodlemobile
-// After login the browser tries to open  moodlemobile://token=BASE64  — the user pastes that link.
+// Moodle grades via cookie scraping.
+// AITU disabled the mobile web service (launch.php → "Web service is not available"),
+// so instead of a token we replay the user's MoodleSession cookie and parse the
+// per-course user grade report (/grade/report/user/index.php?id=COURSEID).
 
-export function extractToken(input) {
-  const s = String(input || '').trim();
-  if (/^[a-f0-9]{32}$/i.test(s)) return s;
-  const m = s.match(/token=([A-Za-z0-9+/=_-]+)/);
-  if (!m) return null;
-  try {
-    const decoded = atob(m[1].replace(/-/g, '+').replace(/_/g, '/'));
-    const parts = decoded.split(':::');            // signature:::token[:::privatetoken]
-    return /^[a-f0-9]{32}$/i.test(parts[1]) ? parts[1] : null;
-  } catch { return null; }
-}
-
-// AES-GCM for the stored token (ENC_KEY secret: any long random string)
+// AES-GCM for the stored cookie (ENC_KEY secret: any long random string).
 async function key(env) {
   const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(env.ENC_KEY));
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
@@ -33,13 +21,62 @@ export async function openToken(env, stored) {
   return new TextDecoder().decode(pt);
 }
 
-export async function ws(env, token, fn, args = {}) {
-  const body = new URLSearchParams({ wstoken: token, wsfunction: fn, moodlewsrestformat: 'json' });
-  for (const [k, v] of Object.entries(args)) body.set(k, String(v));
-  const r = await fetch(`${env.MOODLE_URL}/webservice/rest/server.php`, { method: 'POST', body });
-  const j = await r.json();
-  if (j && j.exception) throw new Error(`${fn}: ${j.message || j.errorcode}`);
-  return j;
+// Accept either a raw MoodleSession value, or a full "name=value; name2=value2" cookie string.
+export function cookieHeader(raw) {
+  const s = String(raw || '').trim().replace(/^Cookie:\s*/i, '');
+  if (!s) return '';
+  if (s.includes('=')) return s.replace(/\s*;\s*/g, '; ');     // already name=value(s)
+  return `MoodleSession=${s}`;                                  // bare value
+}
+
+export class CookieDead extends Error { constructor(m) { super(m); this.code = 'COOKIE_DEAD'; } }
+
+async function get(env, cookie, path) {
+  const r = await fetch(`${env.MOODLE_URL}${path}`, {
+    headers: { cookie, 'user-agent': 'Mozilla/5.0 UniBot', 'accept-language': 'en' },
+    redirect: 'follow',
+  });
+  const html = await r.text();
+  if (/\/login\/index\.php/.test(r.url) || (/name="password"/.test(html) && !/user-grade/.test(html))) {
+    throw new CookieDead('Кука Moodle не принята или истекла');
+  }
+  return html;
+}
+
+const stripTags = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+const decode = (s) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&#0?39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/&nbsp;/g, ' ')
+  .replace(/&ndash;/g, '–').replace(/&mdash;/g, '—');
+const num = (s) => {
+  const t = String(s).replace(/Actions|Grade analysis/g, '').trim();
+  if (!t || t === '-' || t === '—') return null;
+  const m = t.replace(',', '.').match(/-?\d+(?:\.\d+)?/);
+  return m ? parseFloat(m[0]) : null;
+};
+const cell = (row, col) => {
+  const m = row.match(new RegExp(`<t[hd][^>]*class="[^"]*column-${col}[^"]*"[^>]*>([\\s\\S]*?)</t[hd]>`, 'i'));
+  return m ? decode(stripTags(m[1])) : null;
+};
+
+// Parse /grade/report/user/index.php HTML → { course, items:[{name,score,max}] }.
+export function parseGradeReport(html) {
+  const items = [];
+  let course = null;
+  const rows = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  for (const row of rows) {
+    const nm = row.match(/<t[hd][^>]*class="([^"]*column-itemname[^"]*)"[^>]*>([\s\S]*?)<\/t[hd]>/i);
+    if (!nm) continue;
+    const cls = nm[1];
+    const inner = nm[2];
+    const link = inner.match(/<a\b[^>]*>([\s\S]*?)<\/a>/i);
+    const name = decode(stripTags(link ? link[1] : inner));
+    if (/\bcategory\b/.test(cls)) { if (!course && name) course = name.split('|')[0].trim(); continue; }
+    if (!/\bitem\b/.test(cls) || !name) continue;
+    const range = cell(row, 'range');                 // "0–100"
+    const max = range ? (num(range.split(/[–—-]/).pop()) ?? 100) : 100;
+    items.push({ name, score: num(cell(row, 'grade')), max });
+  }
+  return { course, items };
 }
 
 const STOP = new Set(['and', 'of', 'the', 'in', 'for', 'to', 'with', 'и', 'в', 'на']);
@@ -49,77 +86,86 @@ export function initials(name) {
 }
 const norm = (s) => s.toLowerCase().replace(/[^a-zа-я0-9]/gi, '');
 
-// pick our course for a Moodle course: exact / contains / abbreviation
-export function matchCourse(ours, mc) {
-  const names = [mc.shortname, mc.fullname].filter(Boolean);
+// pick our app course for a Moodle course name: exact / contains / abbreviation
+export function matchCourse(ours, name) {
+  for (const c of ours) if (norm(c.name) === norm(name)) return c;
   for (const c of ours) {
     const n = norm(c.name);
-    if (!n) continue;
-    if (names.some((x) => norm(x) === n)) return c;
-  }
-  for (const c of ours) {
-    const n = norm(c.name);
-    if (n.length >= 4 && names.some((x) => norm(x).includes(n))) return c;
-    if (names.some((x) => initials(x) === c.name.toUpperCase().replace(/\s/g, ''))) return c;
+    if (n.length >= 4 && norm(name).includes(n)) return c;
+    if (initials(name) === c.name.toUpperCase().replace(/\s/g, '')) return c;
   }
   return null;
 }
 
-export async function syncGrades(env, user) {
+// stable positive int id for a scraped item (no numeric id when scraping)
+export function itemId(courseId, name) {
+  const s = `${courseId}|${norm(name)}`;
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return (h % 2_000_000_000) + 1;
+}
+
+export async function getCourseIds(env, cookie) {
+  const html = await get(env, cookie, '/my/');
+  return [...new Set((html.match(/course\/view\.php\?id=(\d+)/g) || []).map((s) => +s.match(/id=(\d+)/)[1]))].slice(0, 30);
+}
+
+// Validate a cookie: returns the user's enrolled course count, or throws CookieDead.
+export async function validateCookie(env, cookie) {
+  const ids = await getCourseIds(env, cookie);
+  return ids.length;
+}
+
+export async function scrapeGrades(env, user) {
   const db = env.DB;
-  const token = await openToken(env, user.moodle_token);
-  let uid = user.moodle_userid;
-  if (!uid) {
-    const info = await ws(env, token, 'core_webservice_get_site_info');
-    uid = info.userid;
-    await db.prepare('UPDATE users SET moodle_userid=? WHERE id=?').bind(uid, user.id).run();
-  }
-  const mcourses = await ws(env, token, 'core_enrol_get_users_courses', { userid: uid });
+  const cookie = cookieHeader(await openToken(env, user.moodle_token));
+  if (!cookie) throw new CookieDead('Нет куки Moodle');
+  const courseIds = await getCourseIds(env, cookie);
   const { results: ours } = await db.prepare('SELECT * FROM courses WHERE user_id=?').bind(user.id).all();
-  let items = 0, updated = 0;
-  for (const mc of mcourses.slice(0, 25)) {
-    let course = ours.find((c) => c.moodle_id === mc.id) || matchCourse(ours, mc);
+  let items = 0, updated = 0, scanned = 0;
+  for (const cid of courseIds) {
+    let html;
+    try { html = await get(env, cookie, '/grade/report/user/index.php?id=' + cid); }
+    catch (e) { if (e.code === 'COOKIE_DEAD') throw e; console.log('grade fetch', cid, e.message); continue; }
+    const { course: cname, items: parsed } = parseGradeReport(html);
+    if (!parsed.length || !cname) continue;
+    scanned++;
+
+    let course = ours.find((c) => c.moodle_id === cid) || matchCourse(ours, cname);
     if (!course) {
-      const name = mc.shortname || mc.fullname;
-      const r = await db.prepare('INSERT INTO courses (user_id, name, moodle_id) VALUES (?,?,?) ON CONFLICT(user_id,name) DO UPDATE SET moodle_id=excluded.moodle_id RETURNING *')
-        .bind(user.id, name, mc.id).first();
-      course = r; ours.push(r);
-    } else if (course.moodle_id !== mc.id) {
-      await db.prepare('UPDATE courses SET moodle_id=? WHERE id=?').bind(mc.id, course.id).run();
-      course.moodle_id = mc.id;
+      course = await db.prepare(`INSERT INTO courses (user_id, name, moodle_id) VALUES (?,?,?)
+        ON CONFLICT(user_id,name) DO UPDATE SET moodle_id=excluded.moodle_id RETURNING *`).bind(user.id, cname.slice(0, 80), cid).first();
+      ours.push(course);
+    } else if (course.moodle_id !== cid) {
+      await db.prepare('UPDATE courses SET moodle_id=? WHERE id=?').bind(cid, course.id).run();
+      course.moodle_id = cid;
     }
-    let report;
-    try { report = await ws(env, token, 'gradereport_user_get_grade_items', { courseid: mc.id, userid: uid }); }
-    catch (e) { console.log('grades', mc.id, e.message); continue; }
-    const gi = report.usergrades?.[0]?.gradeitems || [];
+
     const stmts = [];
-    for (const g of gi) {
-      if (g.itemtype === 'course') continue;
-      const name = g.itemtype === 'category' ? `Σ ${g.itemname || 'Категория'}` : (g.itemname || 'Без названия');
-      const score = g.graderaw ?? null;
+    for (const it of parsed) {
+      const id = itemId(course.id, it.name);
       items++;
       stmts.push(db.prepare(`INSERT INTO moodle_items (user_id, course_id, item_id, name, score, max) VALUES (?,?,?,?,?,?)
         ON CONFLICT(user_id,item_id) DO UPDATE SET name=excluded.name, score=excluded.score, max=excluded.max, course_id=excluded.course_id`)
-        .bind(user.id, course.id, g.id, name, score, g.grademax ?? 100));
+        .bind(user.id, course.id, id, it.name, it.score, it.max));
       stmts.push(db.prepare('UPDATE components SET score=?, max=? WHERE user_id=? AND moodle_item=?')
-        .bind(score, g.grademax ?? 100, user.id, g.id));
+        .bind(it.score, it.max, user.id, id));
     }
     if (stmts.length) {
       const res = await db.batch(stmts);
       updated += res.filter((r, i) => i % 2 === 1).reduce((s, r) => s + (r.meta?.changes || 0), 0);
     }
-    // auto-link components to Moodle items with the same name ("Quiz 1" ↔ "Quiz 1")
+    // auto-link components to scraped items with the same name
     const { results: free } = await db.prepare('SELECT id, name FROM components WHERE course_id=? AND moodle_item IS NULL').bind(course.id).all();
-    const taken = new Set();
     const links = [];
     for (const c of free) {
-      const g = gi.find((x) => x.itemtype !== 'course' && !taken.has(x.id) && x.itemname && norm(x.itemname) === norm(c.name));
-      if (!g) continue;
-      taken.add(g.id);
-      links.push(db.prepare('UPDATE components SET moodle_item=?, score=?, max=? WHERE id=?').bind(g.id, g.graderaw ?? null, g.grademax ?? 100, c.id));
+      const it = parsed.find((x) => norm(x.name) === norm(c.name));
+      if (!it) continue;
+      links.push(db.prepare('UPDATE components SET moodle_item=?, score=?, max=? WHERE id=?')
+        .bind(itemId(course.id, it.name), it.score, it.max, c.id));
     }
     if (links.length) { await db.batch(links); updated += links.length; }
   }
   await db.prepare('UPDATE users SET moodle_synced_at=? WHERE id=?').bind(Math.floor(Date.now() / 1000), user.id).run();
-  return { courses: mcourses.length, items, updated };
+  return { courses: scanned, items, updated };
 }

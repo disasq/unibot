@@ -1,6 +1,6 @@
 import { tg } from './telegram.js';
 import { loadAll, syncDeadlines } from './data.js';
-import { syncGrades } from './moodle.js';
+import { scrapeGrades } from './moodle.js';
 import { todayText } from './bot.js';
 import { nowLocal, toMin, fmtDue, fmtLeft } from './time.js';
 import { HOLIDAYS } from '../public/calc.js';
@@ -28,7 +28,16 @@ export async function cron(env, scheduledTime = Date.now()) {
     // 1) sync Moodle calendar every 2 h, grades every 6 h
     try {
       if (user.ics_url && nowSec - user.ics_synced_at > 2 * 3600 && budget > 5) { budget--; await syncDeadlines(env, user); }
-      if (user.moodle_token && nowSec - user.moodle_synced_at > 6 * 3600 && budget > 15) { budget -= 10; await syncGrades(env, user); }
+      if (user.moodle_token && nowSec - user.moodle_synced_at > 6 * 3600 && budget > 15) {
+        budget -= 10;
+        try { await scrapeGrades(env, user); }
+        catch (e) {
+          if (e.code === 'COOKIE_DEAD') {
+            await db.prepare('UPDATE users SET moodle_token=NULL WHERE id=?').bind(user.id).run();
+            await send(user.chat_id, '🔑 Кука Moodle истекла — оценки больше не тянутся. Открой приложение → Настройки → вставь свежую MoodleSession, чтобы снова подтягивало.');
+          } else { console.log('grades', user.id, e.message); }
+        }
+      }
     } catch (e) { console.log('sync', user.id, e.message); }
 
     const all = await loadAll(db, user.id);
